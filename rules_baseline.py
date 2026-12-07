@@ -10,12 +10,12 @@ problem_key format: "<table>:<id>", e.g. "account.move.line:8", "stock.picking:1
 """
 import csv, os, io, sys, zipfile
 from collections import defaultdict
+from reconciliation_totals import PERIOD, format_totals, period_totals
 
 # Always work inside this script's own folder, wherever it is run from
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 DATA_ZIP = "data/odoo_p2p_10po.zip"
-PERIOD = "2026-10"          # month being reconciled
 CUTOFF = "2026-10-31"       # month-end: only documents dated up to here count
 OUT = "rules_findings.csv"   # written to results/
 
@@ -151,7 +151,9 @@ if __name__ == "__main__":
         path, OUT = "data/odoo_p2p_test.zip", "test_" + OUT
     else:
         path = sys.argv[1] if len(sys.argv) > 1 else DATA_ZIP
-    findings = run(load(path))
+    tables = load(path)
+    findings = run(tables)
+    print(f"Authoritative {PERIOD} totals: {format_totals(period_totals(tables))}")
     os.makedirs("results", exist_ok=True)
     OUT = "results/" + OUT
     with open(OUT, "w", newline="", encoding="utf-8") as f:

@@ -33,7 +33,7 @@ v6 (2026-11-12, agent only): v5 agents never ran the check (totals 700 / -5,600 
   (2) submit_findings acts as a grader that says WHAT is wrong but never gives the correct figure:
       - "your October bill (or receipt) total is wrong, recompute it"
       - "your findings add up to X, your own total difference is Y, gap Y-X" (both the agent's own numbers)
-  (3) at most MAX_BOUNCES (5) rejections; after that the last submission is accepted and logged as not reconciled.
+  (3) stop after MAX_BOUNCES (5) rejected submissions without returning findings.
 
 v7 (2026-11-12): only the shared category list changed (new vendor_underbilled, from llm.py v5).
   Same review (before any v7 run): shared month-end cut-off rules (from llm.py) and the same sampling settings
@@ -48,6 +48,8 @@ v8 (2026-11-13): only the shared definition text changed (llm.py v6: underbilled
 Needs:  pip install openai   and the OPENAI_API_KEY environment variable.
 """
 import ast, csv, json, operator, os, sys
+from decimal import Decimal
+from reconciliation_totals import format_totals, period_totals
 
 # Always work inside this script's own folder, wherever it is run from
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -60,7 +62,7 @@ from llm import (load, build_cases, CATEGORIES, CATEGORY_TEXT, MODEL, REASONING_
 RAW_DIR = "llm_raw_v8"   # agent v8 = v7 (calculator, cut-off, temperature 0) + llm.py v6 definition fixes
 
 OUT_PREFIX = "agent_findings_v8"   # + _run<N>.csv
-MAX_BOUNCES = 5      # submit_findings rejects a non-reconciling submission at most this many times
+MAX_BOUNCES = 5      # stop the run after this many rejected submissions
 MAX_STEPS = 60          # safety stop: max number of model turns
 MAX_ROWS = 200          # max rows returned by one query
 
@@ -91,15 +93,23 @@ Deliverable standard - the difference must reconcile:
   needs at least one finding, including pure timing differences.
 - Give each finding explained_difference: the part of the {PERIOD} difference (bill minus receipt)
   it explains; negative when receipts exceed bills; 0 if it explains none.
-- Work out yourself the total {PERIOD} bill value and the total {PERIOD} receipt value across all
-  POs, and the total difference (bills minus receipts). Submit these three figures with your findings.
-- Use the calculate tool for every sum, difference or product - never do arithmetic in your head.
-- Your explained_difference values must add up to your total difference.
-- submit_findings checks your totals and whether your findings add up. If anything is off, the
-  submission is rejected and you are told what is wrong (not the correct figures): recompute,
-  investigate further, and submit the COMPLETE corrected list again.
+- Use the authoritative period totals in the task message. Investigate the POs and explain the difference.
+- Use the calculate tool for arithmetic on individual findings. Your explained_difference values must
+  add up to the authoritative period difference.
+- submit_findings checks the evidence and the sum of your findings. If rejected, investigate further
+  and submit the COMPLETE corrected list again.
 
 """ + CATEGORY_TEXT
+
+SYSTEM_PROMPT += "\nEvidence for submit_findings:\n- Use problem_key to locate the business issue. Use evidence_keys for the monetary calculation.\n- For a receipt or return, cite stock.move:<id> using the stock_move_id from get_po_records. Check the stock_move date in query_table when the period is unclear. For a bill line, cite account.move.line:<id> using account_move_line_id and check its parent bill's invoice_date.\n- Include each in-period line used for the finding once. Use an empty evidence_keys list only when explained_difference is zero and there are no amount lines to cite. Compute explained_difference as bill line subtotals minus signed stock move values. Leave out prior- or later-period lines from the arithmetic even when they explain a timing difference.\n- If submission feedback identifies a wrong key or difference, recheck the source rows and recalculate before resubmitting the complete list.\n"
+
+SYSTEM_PROMPT += """
+Before submitting, check coverage PO by PO:
+- Build your PO list from both in-period bills and in-period stock moves. Include bill-only and receipt-only POs. Retrieve any omitted rows when a query returns fewer rows than its row_count.
+- For each PO, check the in-period bill lines and signed stock moves, including returns. Use calculate to compare their subtotals and classify the PO as balanced, explained, or cause unresolved.
+- Check that every nonzero PO difference is represented in findings and that the findings for each such PO add up to its difference. If the cause is unresolved, report what the records establish and what still needs checking. Avoid counting the same amount twice.
+- If the batch still has an unexplained net amount, recheck omitted POs, incomplete record sets, cross-period entries, and return signs before resubmitting.
+"""
 
 TOOLS = [
     {"type": "function", "function": {
@@ -145,14 +155,13 @@ TOOLS = [
                 "explanation": {"type": "string"},
                 "cause_category": {"type": "string", "enum": CATEGORIES},
                 "problem_key": {"type": "string"},
+                "evidence_keys": {"type": "array", "items": {"type": "string"},
+                                  "description": "Distinct in-period stock.move:<id> and account.move.line:<id> keys used to compute this finding as bills minus receipts. Use only records contributing to this finding."},
                 "explained_difference": {"type": "number"},
                 "action": {"type": "string"}},
-            "required": ["po", "explanation", "cause_category", "problem_key", "explained_difference", "action"],
-            "additionalProperties": False}},
-            "period_bill_total": {"type": "number"},
-            "period_receipt_total": {"type": "number"},
-            "period_difference": {"type": "number"}},
-            "required": ["findings", "period_bill_total", "period_receipt_total", "period_difference"],
+            "required": ["po", "explanation", "cause_category", "problem_key", "evidence_keys", "explained_difference", "action"],
+            "additionalProperties": False}}},
+            "required": ["findings"],
             "additionalProperties": False},
         "strict": True}},
 ]
@@ -209,23 +218,59 @@ def run_tool(tables, cases, name, args):
     return {"error": f"unknown tool {name}"}
 
 
-def grade_submission(args, actual):
-    """The grader: says what is wrong, never the correct figure. Returns (tool result, accepted?)."""
+def finding_problems(findings, cases, amounts):
     problems = []
-    if abs(args["period_bill_total"] - actual["bills"]) > 0.01:
-        problems.append(f"Your {PERIOD} bill total ({args['period_bill_total']:g}) is wrong - recompute it.")
-    if abs(args["period_receipt_total"] - actual["receipts"]) > 0.01:
-        problems.append(f"Your {PERIOD} receipt total ({args['period_receipt_total']:g}) is wrong - recompute it.")
-    if abs(args["period_difference"] - (args["period_bill_total"] - args["period_receipt_total"])) > 0.01:
-        problems.append(f"Your total difference ({args['period_difference']:g}) is not your bill total minus "
-                        f"your receipt total ({args['period_bill_total'] - args['period_receipt_total']:g}).")
-    found = sum(fd["explained_difference"] for fd in args["findings"])
-    if abs(found - args["period_difference"]) > 0.01:
-        problems.append(f"Your findings' explained_difference adds up to {found:g}, but your total difference is "
-                        f"{args['period_difference']:g} (gap {args['period_difference'] - found:g}). A PO may be "
-                        f"missing, or a figure or sign (bill minus receipt) is wrong.")
+    for finding in findings:
+        po = finding["po"]
+        key = finding["problem_key"]
+        case = cases.get(po)
+        if case is None:
+            problems.append(f"Unknown PO {po!r} for problem_key {key!r}.")
+            continue
+        receipt_keys = {f"stock.move:{move['stock_move_id']}"
+                        for receipt in case["receipts_and_returns"] for move in receipt["moves"]}
+        bill_keys = {f"account.move.line:{row['account_move_line_id']}"
+                     for bill in case["vendor_bills"] for row in bill["lines"]}
+        location_keys = {f"purchase.order.line:{row['id']}" for row in case["purchase_order_lines"]}
+        location_keys.update(f"stock.picking:{row['picking_id']}" for row in case["receipts_and_returns"])
+        if key not in location_keys | bill_keys:
+            problems.append(f"problem_key {key!r} is not a linked record for PO {po!r}.")
+        evidence = finding.get("evidence_keys", [])
+        if len(evidence) != len(set(evidence)):
+            problems.append(f"PO {po!r}: evidence keys must be distinct.")
+            continue
+        invalid = set(evidence) - ((receipt_keys | bill_keys) & amounts.keys())
+        if invalid:
+            problems.append(f"PO {po!r}: evidence keys are not linked in-period amount records: {sorted(invalid)}.")
+            continue
+        expected = sum(amounts[item] for item in evidence)
+        reported = Decimal(str(finding["explained_difference"]))
+        if not reported.is_finite() or abs(reported - expected) > Decimal('0.01'):
+            problems.append(f"PO {po!r}: cited records imply bill minus receipt of {expected}, submitted {reported}.")
+    return problems
+
+
+def period_evidence_amounts(tables):
+    amounts = {f"stock.move:{row['id']}": -Decimal(row["value"])
+               for row in tables["stock_move"] if row["date"].startswith(PERIOD)}
+    bill_ids = {bill["id"] for bill in tables["account_move"] if bill["invoice_date"].startswith(PERIOD)}
+    amounts.update({f"account.move.line:{row['id']}": Decimal(row["price_subtotal"])
+                    for row in tables["account_move_line"] if row["move_id"] in bill_ids})
+    return amounts
+
+
+def grade_submission(args, actual, cases, amounts):
+    """The grader: says what is wrong, never the correct figure. Returns (tool result, accepted?)."""
+    evidence_problems = finding_problems(args["findings"], cases, amounts)
+    problems = list(evidence_problems)
+    found = sum((Decimal(str(fd["explained_difference"])) for fd in args["findings"]), Decimal(0))
+    if found.is_finite() and abs(found - actual["difference"]) > Decimal("0.01"):
+        gap = actual["difference"] - found
+        problems.append(f"Findings explain {found:g} of the authoritative {PERIOD} difference "
+                        f"of {actual['difference']:g}. Net difference still to explain: {gap:+g}.")
     if problems:
         return {"status": "rejected", "problems": problems,
+                "invalid_evidence": bool(evidence_problems),
                 "next": "Investigate further, then call submit_findings again with the COMPLETE list."}, False
     return {"status": "accepted - totals correct and findings reconcile"}, True
 
@@ -233,9 +278,10 @@ def grade_submission(args, actual):
 def run_agent(client, tables, cases, run, actual):
     """One full agent run. Returns the submitted findings (or None)."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Please do the {PERIOD} reconciliation."}]
+                {"role": "user", "content": f"Reconcile {PERIOD}. Authoritative totals: {format_totals(actual)}."}]
     trace, findings, bounces, reconciled = [], None, 0, False
-    submissions = []   # agent's own totals at each submission, for the report
+    amounts = period_evidence_amounts(tables)
+    submissions = []   # findings sum and acceptance status for each submission
     for step in range(1, MAX_STEPS + 1):
         resp = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS,
                                               reasoning_effort=REASONING_EFFORT, temperature=TEMPERATURE)
@@ -254,18 +300,13 @@ def run_agent(client, tables, cases, run, actual):
         for c in calls:
             args = json.loads(c.function.arguments or "{}")
             if c.function.name == "submit_findings":
-                result, ok = grade_submission(args, actual)
-                submissions.append({"bill_total": args["period_bill_total"], "receipt_total": args["period_receipt_total"],
-                                    "difference": args["period_difference"],
-                                    "findings_sum": sum(fd["explained_difference"] for fd in args["findings"]),
+                result, ok = grade_submission(args, actual, cases, amounts)
+                submissions.append({"findings_sum": sum(fd["explained_difference"] for fd in args["findings"]),
                                     "accepted": ok})
                 if ok:
                     findings, reconciled = args["findings"], True
-                elif bounces < MAX_BOUNCES:
-                    bounces += 1
                 else:
-                    findings = args["findings"]
-                    result = {"status": "accepted without reconciling (rejection limit reached)"}
+                    bounces += 1
             else:
                 result = run_tool(tables, cases, c.function.name, args)
             trace.append({"step": step, "tool": c.function.name, "args": args,
@@ -276,12 +317,16 @@ def run_agent(client, tables, cases, run, actual):
                 print(f"         -> {result['status']}")
             elif c.function.name == "calculate":
                 print(f"         -> {result.get('result', result.get('error'))}")
-        if findings is not None:
+            if reconciled or bounces >= MAX_BOUNCES:
+                break
+        if reconciled or bounces >= MAX_BOUNCES:
             break
+    stop_reason = "accepted" if reconciled else "rejection_limit" if bounces >= MAX_BOUNCES else "step_limit"
 
     with open(f"{RAW_DIR}/agent_trace_run{run}.json", "w", encoding="utf-8") as f:
         json.dump({"model": MODEL, "run": run, "steps": step, "bounces": bounces, "reconciled": reconciled,
-                   "submissions": submissions, "trace": trace, "messages": messages}, f, indent=2, default=str)
+                   "period_totals": {key: str(value) for key, value in actual.items()},
+                   "stop_reason": stop_reason, "submissions": submissions, "trace": trace, "messages": messages}, f, indent=2, default=str)
     return findings, step, bounces, reconciled, submissions
 
 
@@ -295,10 +340,7 @@ def main():
     client = OpenAI()   # reads OPENAI_API_KEY
     tables = load(data_zip)
     cases = build_cases(tables)   # same per-PO record bundle the fixed workflow uses
-    # true October totals - used only by the grader in submit_findings, never shown to the agent
-    actual = {"bills": sum(float(b["amount_untaxed"]) for b in tables["account_move"] if b["invoice_date"].startswith(PERIOD)),
-              "receipts": sum(float(m["value"]) for m in tables["stock_move"] if m["date"].startswith(PERIOD))}
-    actual["difference"] = actual["bills"] - actual["receipts"]
+    actual = period_totals(tables)
     os.makedirs(RAW_DIR, exist_ok=True)
 
     n_runs = runs_requested(sys.argv[1:])
@@ -310,7 +352,7 @@ def main():
             # failed run: write an empty findings file so it is scored as all-wrong (agreed 2026-11-13)
             # and so the next run does not reuse this run number
             write_findings(f"{OUT_PREFIX}_run{run}.csv", [])
-            print(f"Run {run}: agent did not submit findings within {MAX_STEPS} steps -> scored as a failed run "
+            print(f"Run {run}: agent finished without accepted findings after {steps} steps and {bounces} rejections -> scored as a failed run "
                   f"(empty {OUT_PREFIX}_run{run}.csv). See {RAW_DIR}/agent_trace_run{run}.json\n")
             continue
         out = f"{OUT_PREFIX}_run{run}.csv"
@@ -320,12 +362,9 @@ def main():
             w.writerows([fd["po"], fd["problem_key"], fd["cause_category"], fd["explanation"], fd["action"],
                          fd["explained_difference"]] for fd in findings)
         print(f"{len(findings)} findings written to {out} ({steps} steps)")
-        mark = lambda a, b: "ok" if abs(a - b) < 0.01 else "WRONG"
         for k, sub in enumerate(subs, 1):
-            print(f"  submission {k}: bills {sub['bill_total']:g} ({mark(sub['bill_total'], actual['bills'])}), "
-                  f"receipts {sub['receipt_total']:g} ({mark(sub['receipt_total'], actual['receipts'])}), "
-                  f"difference {sub['difference']:g}, findings add up to {sub['findings_sum']:g}"
-                  f"{'  -> accepted' if sub['accepted'] else ''}")
+            print(f"  submission {k}: findings add up to {sub['findings_sum']:g}"
+                  f"{' -> accepted' if sub['accepted'] else ''}")
         print(f"Rejected {bounces}x, {'reconciled' if reconciled else 'NOT reconciled'} "
               f"(true: bills {actual['bills']:g}, receipts {actual['receipts']:g}, difference {actual['difference']:g})\n")
     print(f"Summary across runs:  python evaluate.py --runs {OUT_PREFIX}")
