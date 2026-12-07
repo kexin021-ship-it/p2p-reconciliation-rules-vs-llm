@@ -2,9 +2,9 @@
 
 At month-end, the value of vendor bills booked in a month rarely equals the value of goods received that month, and an accounts payable analyst has to explain every difference before closing. This project compares three ways to find those differences and name their cause, on the same Odoo-style purchase-to-pay data:
 
-- **Python rules**: deterministic checks on structured fields
-- **Fixed LLM workflow**: code assembles one purchase order's records; the model follows a prescribed worksheet
-- **Tool-using LLM agent**: the model chooses what to investigate, cites records, and submits findings for Python to validate
+- **[Python rules](rules_baseline.py)**: deterministic checks on structured fields
+- **[Fixed LLM workflow](llm.py)**: code assembles one purchase order's records; the model follows a prescribed worksheet
+- **[Tool-using LLM agent](agent.py)**: the model chooses what to investigate, cites records, and submits findings for Python to validate
 
 Both LLM designs use the same model (gpt-5.4-mini, temperature 0), the same eight cause categories and the same record-fetching code.
 
@@ -83,17 +83,17 @@ Cause categories: `timing`, `po_price_error`, `vendor_overbilled`, `vendor_under
 - Prompts and logic were tuned only on the development set, then frozen with file fingerprints before the test set was built.
 - Each LLM design ran 3 times; a run that ends without accepted findings counts as all 10 POs wrong, including the normal POs.
 
-The full history of versions, errors and decisions is in `experiment_log.md`.
+The full history of versions, errors and decisions is in [experiment log](docs/experiment_log.md).
 
 ## Repository layout
 
 ```
-make_data.py, make_test_data.py   generate the development and test data and their answer keys
+scripts/make_data.py, scripts/make_test_data.py   generate the development and test data and their answer keys
 rules_baseline.py                 Python rules
 llm.py                            fixed LLM workflow (also holds the shared category definitions)
 agent.py                          tool-using LLM agent
 evaluate.py                       scoring for all three
-experiment_log.md                 iteration log, decisions and final results
+docs/experiment_log.md                 iteration log, decisions and final results
 data/                             development and test data (zipped Odoo-style tables)
 answer_key/                       expected findings for both sets, kept apart from the data
 results/                          test-set outputs of the frozen versions

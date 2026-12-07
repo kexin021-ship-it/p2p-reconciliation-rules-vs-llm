@@ -2,7 +2,7 @@ import csv, os, zipfile
 from collections import defaultdict
 
 # Always work inside this script's own folder, wherever it is run from
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 OUT = "odoo_p2p_10po"
 DATA_DIR = f"data/{OUT}"      # unzipped tables; the zip goes to data/{OUT}.zip
