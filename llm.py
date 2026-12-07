@@ -56,6 +56,8 @@ Needs:  pip install openai   and the OPENAI_API_KEY environment variable.
 """
 import csv, io, json, os, sys, zipfile
 from collections import defaultdict
+from decimal import Decimal
+from reconciliation_totals import PERIOD, format_totals, period_totals
 
 # Always work inside this script's own folder, wherever it is run from
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -65,7 +67,6 @@ REASONING_EFFORT = "none"     # gpt-5.4-mini default; temperature is only accept
 TEMPERATURE = 0               # as stable as possible (OpenAI does not guarantee identical outputs)
 DATA_ZIP = "data/odoo_p2p_10po.zip"
 TEST_DATA_ZIP = "data/odoo_p2p_test.zip"   # held-out test set: run with --test (outputs get a "test_" prefix)
-PERIOD = "2026-10"
 CUTOFF = "2026-10-31"         # month-end: only documents dated up to here count toward October figures
 RUN_DATE = "2026-11-10"
 OUT_PREFIX = "llm_findings_v6"          # + _run<N>.csv
@@ -327,7 +328,9 @@ def main():
         WORKSHEET_PREFIX, RAW_DIR = "test_" + WORKSHEET_PREFIX, "test_" + RAW_DIR
     OUT_PREFIX, WORKSHEET_PREFIX, RAW_DIR = (f"{RESULTS_DIR}/{p}" for p in (OUT_PREFIX, WORKSHEET_PREFIX, RAW_DIR))
     os.makedirs(RAW_DIR, exist_ok=True)
-    cases = build_cases(load(DATA_ZIP))
+    tables = load(DATA_ZIP)
+    cases = build_cases(tables)
+    actual = period_totals(tables)
     for po, case in cases.items():
         with open(f"{RAW_DIR}/{po}_case.json", "w", encoding="utf-8") as f:
             json.dump(case, f, indent=2)
@@ -368,6 +371,11 @@ def main():
             w.writerow(["po", "period_receipt_value", "period_bill_value", "difference_bill_minus_receipt"])
             w.writerows(ws_rows)
         write_findings(out, rows)
+        worksheet = {key: sum((Decimal(str(row[index])) for row in ws_rows), Decimal(0))
+                     for key, index in (("receipts", 1), ("bills", 2), ("difference", 3))}
+        print(f"Authoritative {PERIOD} totals: {format_totals(actual)}")
+        print(f"Worksheet totals: {format_totals(worksheet)}")
+        print(f"Worksheet minus authoritative: {format_totals({key: worksheet[key] - actual[key] for key in actual})}")
         print(f"{len(rows)} findings written to {out}, worksheet totals to {ws_out}\n")
     print(f"Summary across runs:  python evaluate.py --runs {OUT_PREFIX}")
 

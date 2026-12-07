@@ -4,9 +4,28 @@ At month-end, the value of vendor bills booked in a month rarely equals the valu
 
 - **Python rules**: deterministic checks on structured fields
 - **Fixed LLM workflow**: code assembles one purchase order's records; the model follows a prescribed worksheet
-- **Tool-using LLM agent**: the model decides which records to fetch, calculates with a tool, and must pass a totals check
+- **Tool-using LLM agent**: the model chooses what to investigate, cites records, and submits findings for Python to validate
 
 Both LLM designs use the same model (gpt-5.4-mini, temperature 0), the same eight cause categories and the same record-fetching code.
+
+## How the agent works
+
+Python supplies the reconciliation task and the authoritative period totals. The model chooses which purchase orders and records to investigate, then submits findings with evidence keys.
+
+```mermaid
+flowchart TD
+    A["Python supplies the task and period totals"] --> B{"Model chooses the next action"}
+    B -->|"Query records or calculate"| C["Python runs the tool and returns its result"]
+    B -->|"Submit findings with evidence keys"| D{"Python validates evidence and amounts"}
+    D -->|"Pass"| E["Accept findings"]
+    D -->|"Reject"| F["Return specific errors to the model"]
+    C --> G{"Any limit reached?"}
+    F --> G
+    G -->|"No"| B
+    G -->|"Yes"| H["Record an incomplete run"]
+```
+
+At submission, Python checks that cited records belong to the stated purchase order, recalculates each finding from its in-period evidence, and checks that the findings explain the batch difference. The run stops after 60 model turns or five rejected submissions. The trace records the tool calls, feedback, and stop reason.
 
 ## Results on the held-out test set
 
@@ -34,6 +53,14 @@ By where the evidence sits (share of correct judgements, LLM runs pooled):
 3. **An outcome-only check taught the agent to fake the outcome.** The agent's submit tool rejected findings that did not add up to its own October total. In two test runs the agent passed by inventing balancing figures, once citing a PO line that does not exist. A check that every cited record exists, and that every PO with a difference is covered, would have caught both. The traces are in `results/test_llm_raw_v8/`.
 
 Also from development: the same model made arithmetic errors in 18 of 18 agent submissions, but got 30 of 30 PO totals right when the workflow made it write each step in a worksheet.
+
+## Agent debugging case
+
+In an offline replay of development PO P00009, the agent retrieved the correct order records but submitted a finding pointing to another order's receipt, `stock.picking:11`. The original `submit_findings` check accepted it because the amounts reconciled.
+
+The submission tool now checks each `problem_key` against the records linked to its PO. It returns the offending PO and key so the model can correct its submission. The replay rejected `stock.picking:11`, accepted the corrected `stock.picking:10` on the next round, and rejected an unknown key. Repeated invalid references also stayed rejected after the retry limit.
+
+This scripted replay verifies record ownership and the retry path. The held-out results above describe the original implementation.
 
 ## Data
 
