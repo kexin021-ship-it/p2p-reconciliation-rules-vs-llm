@@ -1,4 +1,4 @@
-"""Held-out TEST set: 10 POs designed together with the user on 2026-11-14 (see experiment_log.md).
+"""Held-out TEST set: 10 POs designed together with the user on 2026-11-14 (see docs/experiment_log.md).
 
 Writes:
   odoo_p2p_test.zip                       data for rules / workflow / agent (same tables as the dev set)
@@ -11,7 +11,7 @@ so the position of a PO says nothing about its answer.
 import csv, os, random, zipfile
 from collections import defaultdict
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 OUT = "odoo_p2p_test"
 DATA_DIR = f"data/{OUT}"      # unzipped tables; the zip goes to data/{OUT}.zip
